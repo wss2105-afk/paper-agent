@@ -93,8 +93,17 @@
 - [현황 메모] 배포 볼륨 학습 논문 수(2026-11-30): 내 논문 54편(56개 중 2개 추출
   실패) / 프로젝트 1 Eyetracking 7 · 2 AI사전사후2026년1학기 0 · 3 김여사 10 ·
   4 에이전틱 44 · 5 테크활용 31.
-- [주의] railway CLI 경고: railway.toml(Config as Code)이 2026-12-01까지만 동작
-  한다고 함 → `railway config migrate` 안내. 아직 미조치(사용자 결정 대기).
+- [주의] railway.toml(Config as Code) 지원 종료 대비 — Procfile 추가
+  · railway CLI는 "2026-12-01까지 동작", 공식 문서는 "2027-01-01 hard cutoff"로
+    날짜가 다름. `railway config migrate status`는 "production에 Config as Code를
+    읽는 서비스 없음"이라고 하는데, 시작 명령(streamlit run ...)은 저장소에서
+    railway.toml에만 있었음(서비스 설정엔 startCommand 없음, builder는 RAILPACK).
+    → 실제로 toml이 읽히는지 확정 못 함.
+  · 조치: 같은 시작 명령을 Procfile(web:)에도 넣음. toml이 무시돼도 앱이 뜨게.
+    railway.toml은 그대로 둠.
+  · ★하지 않은 것★ IaC 이전(railway config migrate --apply / cutover / config
+    apply). 생성되는 파일에 볼륨(/data, 학습 데이터 전부)과 restart 정책이 빠져
+    있어, 적용 시 볼륨에 어떤 영향이 있는지 확인 전에는 실행하지 않음.
 - [인용 자동 삽입: 입력창이 안 뜨던 문제] (사용자: "인용자동삽입에 입력창이
   안뜨는데")
   · 원인(코드): "📁 내 라이브러리만"(기본값)인데 현재 프로젝트 라이브러리가
