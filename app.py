@@ -1132,7 +1132,7 @@ elif mode == "✒️ 인용 자동 삽입":
 
     cite_source = st.radio(
         "참고문헌 출처 선택",
-        ["📁 내 논문 + 프로젝트 라이브러리", "🌐 외부 검색 포함 (Semantic Scholar + arXiv)"],
+        ["📁 내 논문 + 프로젝트 라이브러리", "🌐 외부 검색 포함 (OpenAlex + Semantic Scholar)"],
         horizontal=True,
     )
     use_external = cite_source.startswith("🌐")
@@ -1177,12 +1177,28 @@ elif mode == "✒️ 인용 자동 삽입":
                 _plan = cp.build_cite_plan(draft, my_library, library, top_k=top_k)
             _ext = []
             if use_external:
-                with st.spinner("외부 검색 중 (Semantic Scholar + arXiv)..."):
-                    try:
-                        _ext = [{"source": f"{p['authors']} ({p['year']})", "text": p["abstract"] or ""}
-                                for p in cached_search(draft[:200], top_k, "둘 다", version=3)]
-                    except Exception as e:
-                        st.error(f"외부 검색 오류: {e}")
+                # 초안 문장을 그대로 검색어로 쓰면(특히 한국어) 결과가 0건이라,
+                # 문헌 추천과 같은 방식으로 영어 학술 검색어 2~3개로 바꿔 검색한다.
+                with st.spinner("외부 검색 중 (OpenAlex + Semantic Scholar)..."):
+                    _ext_qs = _gen_search_queries(draft[:1500])
+                    _ext_lists, _ext_err = [], ""
+                    for _q in _ext_qs:
+                        try:
+                            _ext_lists.append(cached_search(_q, top_k, "둘 다", version=6))
+                        except Exception as e:
+                            _ext_err = str(e)
+                    for _p in dedup_papers(interleave(_ext_lists))[:top_k]:
+                        _bib = f"{_p['authors']} ({_p['year']}). {_p['title']}."
+                        if _p.get("journal"):
+                            _bib += f" {_p['journal']}."
+                        if _p.get("url"):
+                            _bib += f" {_p['url']}"
+                        _ext.append({"source": _bib, "text": _p.get("abstract") or ""})
+                st.caption("🔎 외부 검색어: " + " · ".join(_ext_qs))
+                if not _ext:
+                    st.warning("외부 검색에서 관련 논문을 찾지 못했어요"
+                               + (f" ({_ext_err})" if _ext_err else "")
+                               + ". 내 논문·라이브러리 자료만으로 진행해요.")
             if cp.plan_is_empty(_plan, _ext):
                 st.session_state.pop("cite_result", None)
                 st.error("관련 문헌을 찾지 못했어요.")
