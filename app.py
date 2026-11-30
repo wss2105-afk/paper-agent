@@ -1125,72 +1125,84 @@ elif mode == "✒️ 인용 자동 삽입":
     )
     use_external = cite_source.startswith("🌐")
 
-    if not use_external and not library.is_ready():
-        st.warning("먼저 '📚 단락 작성 · 논문 분석' 모드에서 PDF를 업로드하고 '문헌 학습 시작'을 눌러주세요. (또는 위에서 🌐 외부 검색을 선택하세요)")
-    else:
-        draft = st.text_area("초안 텍스트를 입력하세요", height=250,
-                             placeholder="인용을 넣고 싶은 글을 여기에 붙여넣으세요...")
-        top_k = st.slider("참고할 논문 수", 3, 10, 5)
+    # 입력창은 항상 보여 준다. 라이브러리가 비어 있으면 안내만 띄우고 버튼을 막는다.
+    _cite_blocked = not use_external and not library.is_ready()
+    if _cite_blocked:
+        if library.indexing:
+            st.warning("이 프로젝트의 참고문헌 라이브러리를 학습하는 중이에요. 잠시 뒤 다시 시도하거나, 위에서 🌐 외부 검색을 선택하세요.")
+        else:
+            st.warning("현재 프로젝트에 학습된 참고문헌이 없어요. '📚 단락 작성 · 논문 분석' 모드에서 PDF를 업로드하거나(다른 프로젝트에 올렸다면 사이드바에서 그 프로젝트로 전환), 위에서 🌐 외부 검색을 선택하세요.")
 
-        cite_style_profile = load_style_profile(str(STYLE_PROFILE))
-        use_my_style_cite = st.checkbox(
-            "🖊️ 내 스타일 유지",
-            value=bool(cite_style_profile),
-            disabled=not cite_style_profile,
-            help="사이드바에서 내 논문 스타일을 분석한 뒤 사용 가능해요." if not cite_style_profile else "인용 삽입 후에도 내 문체를 유지합니다.",
-        )
+    draft = st.text_area("초안 텍스트를 입력하세요", height=250,
+                         placeholder="인용을 넣고 싶은 글을 여기에 붙여넣으세요...",
+                         key="cite_draft")
+    top_k = st.slider("참고할 논문 수", 3, 10, 5)
 
-        if st.button("✒️ 인용 삽입", use_container_width=True, disabled=not draft):
-            results = []
+    cite_style_profile = load_style_profile(str(STYLE_PROFILE))
+    use_my_style_cite = st.checkbox(
+        "🖊️ 내 스타일 유지",
+        value=bool(cite_style_profile),
+        disabled=not cite_style_profile,
+        help="사이드바에서 내 논문 스타일을 분석한 뒤 사용 가능해요." if not cite_style_profile else "인용 삽입 후에도 내 문체를 유지합니다.",
+    )
 
-            if not use_external:
-                # 내 라이브러리에서 검색
-                with st.spinner("라이브러리에서 관련 문헌 검색 중..."):
-                    lib_results = library.search(draft[:300], top_k=top_k)
-                results = [
+    # 버튼을 초안 유무로 막지 않는다: text_area 값은 포커스를 벗어나야 전달돼서,
+    # 붙여넣은 직후엔 버튼이 계속 비활성으로 보이기 때문. 빈 초안은 클릭 시 안내.
+    if st.button("✒️ 인용 삽입", use_container_width=True, disabled=_cite_blocked):
+        results = []
+
+        if not draft.strip():
+            st.warning("초안 텍스트를 먼저 입력해 주세요.")
+        elif not use_external:
+            # 내 라이브러리에서 검색
+            with st.spinner("라이브러리에서 관련 문헌 검색 중..."):
+                lib_results = library.search(draft[:300], top_k=top_k)
+            results = [
+                {"source": r["source"], "text": r["text"]}
+                for r in lib_results
+            ]
+        else:
+            # 외부 검색 (Semantic Scholar + arXiv)
+            with st.spinner("외부 검색 중 (Semantic Scholar + arXiv)..."):
+                try:
+                    ext_papers = cached_search(draft[:200], top_k, "둘 다", version=3)
+                    results = [
+                        {
+                            "source": f"{p['authors']} ({p['year']})",
+                            "text": p["abstract"],
+                        }
+                        for p in ext_papers
+                    ]
+                except Exception as e:
+                    st.error(f"외부 검색 오류: {e}")
+
+            # 라이브러리도 함께 활용 (있으면)
+            if library.is_ready():
+                lib_results = library.search(draft[:300], top_k=3)
+                lib_formatted = [
                     {"source": r["source"], "text": r["text"]}
                     for r in lib_results
                 ]
-            else:
-                # 외부 검색 (Semantic Scholar + arXiv)
-                with st.spinner("외부 검색 중 (Semantic Scholar + arXiv)..."):
-                    try:
-                        ext_papers = cached_search(draft[:200], top_k, "둘 다", version=3)
-                        results = [
-                            {
-                                "source": f"{p['authors']} ({p['year']})",
-                                "text": p["abstract"],
-                            }
-                            for p in ext_papers
-                        ]
-                    except Exception as e:
-                        st.error(f"외부 검색 오류: {e}")
+                results = lib_formatted + results
 
-                # 라이브러리도 함께 활용 (있으면)
-                if library.is_ready():
-                    lib_results = library.search(draft[:300], top_k=3)
-                    lib_formatted = [
-                        {"source": r["source"], "text": r["text"]}
-                        for r in lib_results
-                    ]
-                    results = lib_formatted + results
+        if not draft.strip():
+            pass
+        elif not results:
+            st.error("관련 문헌을 찾지 못했어요.")
+        else:
+            with st.expander(f"🔍 활용할 참고문헌 {len(results)}개", expanded=False):
+                for r in results:
+                    st.markdown(f"**{r['source']}**")
+                    st.caption(r["text"][:200] + "...")
+                    st.divider()
 
-            if not results:
-                st.error("관련 문헌을 찾지 못했어요.")
-            else:
-                with st.expander(f"🔍 활용할 참고문헌 {len(results)}개", expanded=False):
-                    for r in results:
-                        st.markdown(f"**{r['source']}**")
-                        st.caption(r["text"][:200] + "...")
-                        st.divider()
+            with st.spinner("인용 삽입 중..."):
+                applied_cite_profile = cite_style_profile if use_my_style_cite else None
+                result_text = insert_citations(draft, results, applied_cite_profile)
 
-                with st.spinner("인용 삽입 중..."):
-                    applied_cite_profile = cite_style_profile if use_my_style_cite else None
-                    result_text = insert_citations(draft, results, applied_cite_profile)
-
-                st.markdown("### 인용이 삽입된 텍스트")
-                st.markdown(result_text)
-                export_buttons(result_text, "인용삽입결과", "cite")
+            st.markdown("### 인용이 삽입된 텍스트")
+            st.markdown(result_text)
+            export_buttons(result_text, "인용삽입결과", "cite")
 
 # ── 문헌 추천 ────────────────────────────────────────────────
 elif mode == "🔍 문헌 추천":
