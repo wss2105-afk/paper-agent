@@ -186,6 +186,20 @@ class ReferenceLibrary:
             results.append(item)
         return sorted(results, key=lambda x: x["score"], reverse=True)
 
+    def search_in_source(self, query, source, n=2):
+        """특정 논문 한 편 안에서 질의와 가장 관련된 청크 n개를 원문 순서로 이어 반환.
+        (인용 원문 대조용) 해당 논문이 없으면 ""."""
+        idxs = [i for i, m in enumerate(self.metadata) if m["source"] == source]
+        if not idxs or not self.bm25:
+            return ""
+        q_tokens = tokenize(query)
+        scores = self.bm25.get_scores(q_tokens)
+        qset = set(q_tokens)
+        ranked = sorted(
+            idxs, reverse=True,
+            key=lambda i: (scores[i], len(qset & set(self._doc_tokens[i]))))[:n]
+        return "\n(...)\n".join(self.documents[i] for i in sorted(ranked))
+
     def get_head(self, source, max_chars=700):
         """논문 첫머리(제목·저자·연도·학술지가 보통 담긴 부분)를 반환.
         단락 작성 시 실제 서지 정보 기반 (저자, 연도) 인용에 사용한다."""

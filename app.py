@@ -20,6 +20,7 @@ from export import (to_word, to_markdown, to_word_redline, to_hwpx_redline,
                     diff_segments, to_stats_docx)
 import inplace_redline as ir
 import journal_format as jf
+import cite_plan as cp
 from data_analyzer import load_file, summarize_dataframe, summarize_interview, get_preview, get_basic_stats, load_codebook_text, load_document_text
 from stats_runner import (
     run_ttest_ind, run_ttest_rel, run_anova, run_correlation,
@@ -484,35 +485,46 @@ def augment_question(question, context):
 - 자료가 질문과 무관하면 자료를 억지로 끌어오지 말고 그냥 질문에 답하세요."""
 
 
-def insert_citations(draft_text, search_results, style_profile=None):
-    ref_texts = "\n\n".join(
-        f"[논문 {i+1}: {r['source']}]\n{r['text']}"
-        for i, r in enumerate(search_results)
-    )
-    style_section = build_style_instruction(style_profile) if style_profile else ""
-    prompt = f"""다음 초안 텍스트에서 인용이 필요한 주장이나 사실을 찾아 참고문헌을 자동으로 삽입해주세요.
-{style_section}
-[초안 텍스트]
-{draft_text}
-
-[사용 가능한 참고문헌]
-{ref_texts}
-
-작업 지침:
-1. [사용 가능한 참고문헌]에 실제로 있는 자료만 인용하세요. 목록에 없는 저자·연도·문헌을 절대 지어내지 마세요.
-2. 초안의 주장이 제공된 참고문헌으로 실제 뒷받침될 때만 (저자, 연도) 형식으로 삽입하세요. 저자·연도를 자료에서 확인할 수 없으면 출처 이름을 그대로 쓰고, 뒷받침할 자료가 아예 없으면 인용을 넣지 말고 그 문장 뒤에 "[근거 자료 없음]"으로 표시하세요.
-3. 참고문헌 내용과 실제로 관련된 곳에만 삽입하세요.
-4. 수정된 전체 텍스트를 출력하세요.
-5. 마지막에 "**참고문헌:**" 섹션에 실제 인용한 자료만 나열하세요.
-6. 인용을 삽입한 위치와 이유를 간단히 설명하세요.
-"""
+def _run_cite_prompt(prompt):
+    """인용 삽입/인용 보강 제안 공용 호출. 반환: (본문, 잘림 여부)"""
     response = _call_claude(
         model="claude-sonnet-4-6",
-        max_tokens=4096,
+        max_tokens=8192,
         system=SYSTEM_PROMPT,
         messages=[{"role": "user", "content": prompt}],
     )
-    return response.content[0].text
+    return response.content[0].text, response.stop_reason == "max_tokens"
+
+
+def render_cite_plan(plan, external=None):
+    """인용 후보를 우선순위별로 보여 준다(인용 자동 삽입·글쓰기 교정 공용)."""
+    external = external or []
+    _n_ok = sum(1 for c in plan["cited"] if c.get("original"))
+    st.caption(
+        f"🥇 내 논문에서 인용했던 문헌 {len(plan['cited'])}편 (원문 후보 찾음 {_n_ok}편) · "
+        f"🥈 프로젝트 라이브러리 {len(plan['library'])}편"
+        + (f" · 🥉 외부 검색 {len(external)}편" if external else ""))
+    with st.expander("🔍 활용할 참고문헌 (우선순위순)", expanded=False):
+        if plan["cited"]:
+            st.markdown("**🥇 1순위 — 내 논문에서 내가 인용했던 문헌**")
+            for c in plan["cited"]:
+                _orig = (f"원문 후보: 라이브러리 「{c['original']}」" if c.get("original")
+                         else "원문 미보유 (라이브러리에 원문 PDF 없음)")
+                st.markdown(f"- **{c['label']}** — 내 논문 「{c['my_source']}」에서 인용 · {_orig}")
+                if c.get("ref_entry"):
+                    st.caption("서지: " + c["ref_entry"][:200])
+        elif plan["my_hits"]:
+            st.caption("내 논문에서 초안과 관련된 대목은 찾았지만, 그 안에 초안과 맞는 인용은 없었어요.")
+        if plan["library"]:
+            st.markdown("**🥈 2순위 — 프로젝트 라이브러리**")
+            for r in plan["library"]:
+                st.markdown(f"- **{r['source']}**" + (" · 내 논문 요지와 부합" if r["gist"] else ""))
+                st.caption(r["text"][:200] + "...")
+        if external:
+            st.markdown("**🥉 3순위 — 외부 검색**")
+            for r in external:
+                st.markdown(f"- **{r['source']}**")
+                st.caption((r["text"] or "")[:200] + "...")
 
 
 def _split_for_correction(text, limit=3000):
@@ -1120,23 +1132,32 @@ elif mode == "✒️ 인용 자동 삽입":
 
     cite_source = st.radio(
         "참고문헌 출처 선택",
-        ["📁 내 라이브러리만", "🌐 외부 검색 포함 (Semantic Scholar + arXiv)"],
+        ["📁 내 논문 + 프로젝트 라이브러리", "🌐 외부 검색 포함 (Semantic Scholar + arXiv)"],
         horizontal=True,
     )
     use_external = cite_source.startswith("🌐")
+    st.caption(
+        "우선순위: 🥇 내 논문에서 내가 인용했던 문헌(라이브러리에 원문이 있으면 원문과 대조해 표시) → "
+        "🥈 프로젝트 라이브러리 문헌(내 논문 요지와 맞는 것 먼저)"
+        + (" → 🥉 외부 검색" if use_external else "")
+        + f" · 내 논문 {my_library.count_papers() if my_library.is_ready() else 0}편"
+        f" · 라이브러리 {library.count_papers() if library.is_ready() else 0}편")
 
-    # 입력창은 항상 보여 준다. 라이브러리가 비어 있으면 안내만 띄우고 버튼을 막는다.
-    _cite_blocked = not use_external and not library.is_ready()
+    # 입력창은 항상 보여 준다. 쓸 자료가 하나도 없으면 안내만 띄우고 버튼을 막는다.
+    _cite_blocked = (not use_external and not library.is_ready()
+                     and not my_library.is_ready())
     if _cite_blocked:
-        if library.indexing:
-            st.warning("이 프로젝트의 참고문헌 라이브러리를 학습하는 중이에요. 잠시 뒤 다시 시도하거나, 위에서 🌐 외부 검색을 선택하세요.")
+        if library.indexing or my_library.indexing:
+            st.warning("참고문헌을 학습하는 중이에요. 잠시 뒤 다시 시도하거나, 위에서 🌐 외부 검색을 선택하세요.")
         else:
-            st.warning("현재 프로젝트에 학습된 참고문헌이 없어요. '📚 단락 작성 · 논문 분석' 모드에서 PDF를 업로드하거나(다른 프로젝트에 올렸다면 사이드바에서 그 프로젝트로 전환), 위에서 🌐 외부 검색을 선택하세요.")
+            st.warning("학습된 자료가 없어요. 사이드바에 내 논문을 올리거나 '📚 단락 작성 · 논문 분석' 모드에서 프로젝트 PDF를 업로드하세요(다른 프로젝트에 올렸다면 사이드바에서 그 프로젝트로 전환). 또는 위에서 🌐 외부 검색을 선택하세요.")
+    elif not my_library.is_ready():
+        st.info("내 논문이 아직 없어(또는 색인 중이라) 프로젝트 라이브러리만으로 인용해요. 사이드바에 내 논문을 올리면 내가 인용했던 문헌을 먼저 추천해요.")
 
     draft = st.text_area("초안 텍스트를 입력하세요", height=250,
                          placeholder="인용을 넣고 싶은 글을 여기에 붙여넣으세요...",
                          key="cite_draft")
-    top_k = st.slider("참고할 논문 수", 3, 10, 5)
+    top_k = st.slider("프로젝트 라이브러리에서 참고할 논문 수", 3, 10, 5)
 
     cite_style_profile = load_style_profile(str(STYLE_PROFILE))
     use_my_style_cite = st.checkbox(
@@ -1149,60 +1170,37 @@ elif mode == "✒️ 인용 자동 삽입":
     # 버튼을 초안 유무로 막지 않는다: text_area 값은 포커스를 벗어나야 전달돼서,
     # 붙여넣은 직후엔 버튼이 계속 비활성으로 보이기 때문. 빈 초안은 클릭 시 안내.
     if st.button("✒️ 인용 삽입", use_container_width=True, disabled=_cite_blocked):
-        results = []
-
         if not draft.strip():
             st.warning("초안 텍스트를 먼저 입력해 주세요.")
-        elif not use_external:
-            # 내 라이브러리에서 검색
-            with st.spinner("라이브러리에서 관련 문헌 검색 중..."):
-                lib_results = library.search(draft[:300], top_k=top_k)
-            results = [
-                {"source": r["source"], "text": r["text"]}
-                for r in lib_results
-            ]
         else:
-            # 외부 검색 (Semantic Scholar + arXiv)
-            with st.spinner("외부 검색 중 (Semantic Scholar + arXiv)..."):
-                try:
-                    ext_papers = cached_search(draft[:200], top_k, "둘 다", version=3)
-                    results = [
-                        {
-                            "source": f"{p['authors']} ({p['year']})",
-                            "text": p["abstract"],
-                        }
-                        for p in ext_papers
-                    ]
-                except Exception as e:
-                    st.error(f"외부 검색 오류: {e}")
+            with st.spinner("내 논문과 라이브러리에서 인용 후보를 찾는 중..."):
+                _plan = cp.build_cite_plan(draft, my_library, library, top_k=top_k)
+            _ext = []
+            if use_external:
+                with st.spinner("외부 검색 중 (Semantic Scholar + arXiv)..."):
+                    try:
+                        _ext = [{"source": f"{p['authors']} ({p['year']})", "text": p["abstract"] or ""}
+                                for p in cached_search(draft[:200], top_k, "둘 다", version=3)]
+                    except Exception as e:
+                        st.error(f"외부 검색 오류: {e}")
+            if cp.plan_is_empty(_plan, _ext):
+                st.session_state.pop("cite_result", None)
+                st.error("관련 문헌을 찾지 못했어요.")
+            else:
+                with st.spinner("인용 삽입 중..."):
+                    _style = build_style_instruction(cite_style_profile) if use_my_style_cite else ""
+                    _text, _trunc = _run_cite_prompt(cp.build_cite_prompt(draft, _plan, _ext, _style))
+                st.session_state["cite_result"] = {
+                    "text": _text, "truncated": _trunc, "plan": _plan, "external": _ext}
 
-            # 라이브러리도 함께 활용 (있으면)
-            if library.is_ready():
-                lib_results = library.search(draft[:300], top_k=3)
-                lib_formatted = [
-                    {"source": r["source"], "text": r["text"]}
-                    for r in lib_results
-                ]
-                results = lib_formatted + results
-
-        if not draft.strip():
-            pass
-        elif not results:
-            st.error("관련 문헌을 찾지 못했어요.")
-        else:
-            with st.expander(f"🔍 활용할 참고문헌 {len(results)}개", expanded=False):
-                for r in results:
-                    st.markdown(f"**{r['source']}**")
-                    st.caption(r["text"][:200] + "...")
-                    st.divider()
-
-            with st.spinner("인용 삽입 중..."):
-                applied_cite_profile = cite_style_profile if use_my_style_cite else None
-                result_text = insert_citations(draft, results, applied_cite_profile)
-
-            st.markdown("### 인용이 삽입된 텍스트")
-            st.markdown(result_text)
-            export_buttons(result_text, "인용삽입결과", "cite")
+    # 결과는 세션에 보관 — 다운로드 버튼을 눌러도(재실행돼도) 사라지지 않게
+    _cr = st.session_state.get("cite_result")
+    if _cr:
+        render_cite_plan(_cr["plan"], _cr["external"])
+        if _cr["truncated"]:
+            st.warning("⚠️ 출력이 길어 끝부분이 잘렸을 수 있어요. 초안을 나눠서 다시 시도해 주세요.")
+        st.markdown(_cr["text"])
+        export_buttons(_cr["text"], "인용삽입결과", "cite")
 
 # ── 문헌 추천 ────────────────────────────────────────────────
 elif mode == "🔍 문헌 추천":
@@ -2171,6 +2169,50 @@ elif mode == "✍️ 글쓰기 교정":
         disabled=not corr_style_profile,
         help="사이드바에서 내 논문 스타일을 분석한 뒤 사용 가능해요." if not corr_style_profile else "교정할 때 내 고유 문체·어휘를 유지합니다.",
     )
+
+    # ── 인용 보강 제안: 글은 고치지 않고, 어디에 어떤 인용을 넣으면 좋을지 정리 ──
+    _sug_ready = my_library.is_ready() or library.is_ready()
+    with st.expander("📌 인용 보강 제안 — 내 논문에서 인용했던 문헌·라이브러리 문헌을 어디에 넣으면 좋을지 정리",
+                     expanded=bool(st.session_state.get("corr_cite_suggest"))):
+        st.caption(
+            "교정과 별개로, 이 글에서 인용을 추가하면 좋을 곳을 찾아 정리해요. "
+            "🥇 내 논문에서 내가 인용했던 문헌(원문이 라이브러리에 있으면 원문 대조) → 🥈 프로젝트 라이브러리 순으로 추천합니다. "
+            f"· 내 논문 {my_library.count_papers() if my_library.is_ready() else 0}편"
+            f" · 라이브러리 {library.count_papers() if library.is_ready() else 0}편")
+        if not _sug_ready:
+            st.info("학습된 내 논문이나 프로젝트 라이브러리가 있어야 쓸 수 있어요.")
+        if st.button("📌 인용 보강 제안 받기", key="corr_cite_btn", disabled=not _sug_ready):
+            _stext = (text_input or "").strip()
+            if not _stext:
+                st.warning("교정할 글을 먼저 입력하거나 파일을 올려 주세요.")
+            else:
+                _SUG_LIMIT = 15000
+                _cut = len(_stext) > _SUG_LIMIT
+                with st.spinner("내 논문과 라이브러리에서 인용 후보를 찾는 중..."):
+                    _splan = cp.build_cite_plan(_stext[:_SUG_LIMIT], my_library, library, top_k=6)
+                if cp.plan_is_empty(_splan):
+                    st.session_state.pop("corr_cite_suggest", None)
+                    st.error("이 글과 관련된 문헌을 내 논문·라이브러리에서 찾지 못했어요.")
+                else:
+                    with st.spinner("인용을 넣을 곳을 정리하는 중..."):
+                        _stxt, _strunc = _run_cite_prompt(
+                            cp.build_suggest_prompt(_stext[:_SUG_LIMIT], _splan))
+                    st.session_state["corr_cite_suggest"] = {
+                        "text": _stxt, "truncated": _strunc, "plan": _splan, "cut": _cut}
+        _sg = st.session_state.get("corr_cite_suggest")
+        if _sg:
+            if _sg["cut"]:
+                st.warning("글이 길어 앞 15,000자만 검토했어요. 나머지는 문단 범위를 나눠 다시 실행해 주세요.")
+            if _sg["truncated"]:
+                st.warning("⚠️ 출력이 길어 끝부분이 잘렸을 수 있어요.")
+            render_cite_plan(_sg["plan"])
+            st.markdown(_sg["text"])
+            _sc1, _sc2 = st.columns(2)
+            _sc1.download_button("📋 제안 저장 (.txt)", _sg["text"], file_name="인용보강제안.txt",
+                                 mime="text/plain", key="corr_cite_dl")
+            if _sc2.button("🗑️ 제안 지우기", key="corr_cite_clear"):
+                st.session_state.pop("corr_cite_suggest", None)
+                st.rerun()
 
     if corr_inplace_mode and st.button("교정 시작", key="corr_inplace_start") and text_input:
         style_section = build_style_instruction(corr_style_profile) if use_my_style_corr else ""
