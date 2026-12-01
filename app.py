@@ -78,6 +78,13 @@ for d in [PDF_DIR, DB_DIR, MY_PAPERS_DIR]:
 
 client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
 
+# 모델: 일반 기능은 Sonnet 5.5, 글 전체 논리 진단만 Fable 5.2(가장 깊은 추론, 단가 4배).
+MODEL_MAIN = "claude-sonnet-5-5"
+MODEL_DIAG = "claude-fable-5-2"
+# 두 모델 모두 안전 분류기가 요청을 거절(stop_reason "refusal")할 수 있다. 거절되면
+# 같은 요청을 서버가 대체 모델로 다시 돌리게 한다(논문 글이 오탐으로 막히는 경우 대비).
+_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
 SYSTEM_PROMPT = """당신은 교육공학 분야의 학술 논문 작성을 전문적으로 돕는 AI 에이전트입니다.
 
 ⛔ 최우선 절대 원칙 — 사실성(정확성)은 완성도보다 언제나 우선합니다:
@@ -155,7 +162,14 @@ def _call_claude(**kwargs):
     """client.messages.create를 감싸 오류를 사용자 친화적으로 처리하는 공용 함수.
     성공하면 응답 객체를 반환하고, 오류가 나면 안내 메시지를 띄운 뒤 실행을 안전하게 멈춘다."""
     try:
-        return client.messages.create(**kwargs)
+        # 스트리밍으로 받는다: 새 모델은 답하기 전에 추론(thinking)을 하고 그 토큰도
+        # max_tokens에 포함돼 한도를 크게 잡는데, 일반 요청은 그만큼 길면 타임아웃 난다.
+        with client.beta.messages.stream(
+                betas=[_FALLBACK_BETA], extra_body={"fallbacks": "default"}, **kwargs) as stream:
+            response = stream.get_final_message()
+        if response.stop_reason != "refusal":
+            return response
+        st.error("🚫 AI가 이 요청을 처리하지 않았어요(안전 필터). 글의 표현을 바꾸거나 범위를 나눠 다시 시도해주세요.")
     except anthropic.RateLimitError:
         st.error("⏳ 지금 요청이 많아 잠시 제한됐어요. 1~2분 후 다시 시도해주세요.")
     except anthropic.APIConnectionError:
@@ -167,14 +181,20 @@ def _call_claude(**kwargs):
     st.stop()
 
 
-def chat_with_claude(messages, return_truncated=False):
+def _resp_text(response):
+    """응답의 글 부분만 모은다. 새 모델은 응답 맨 앞에 thinking 블록이 올 수 있어
+    첫 블록만 읽으면 안 된다."""
+    return "".join(b.text for b in response.content if b.type == "text")
+
+
+def chat_with_claude(messages, return_truncated=False, model=MODEL_MAIN):
     response = _call_claude(
-        model="claude-sonnet-4-6",
-        max_tokens=8192,
+        model=model,
+        max_tokens=32000,
         system=SYSTEM_PROMPT,
         messages=messages,
     )
-    text = response.content[0].text
+    text = _resp_text(response)
     if return_truncated:
         return text, response.stop_reason == "max_tokens"
     return text
@@ -240,12 +260,12 @@ def write_paragraph_with_refs(topic, style, results, style_profile=None, languag
 {source_list}
 """
     response = _call_claude(
-        model="claude-sonnet-4-6",
-        max_tokens=4096,
+        model=MODEL_MAIN,
+        max_tokens=16000,
         system=SYSTEM_PROMPT,
         messages=[{"role": "user", "content": prompt}],
     )
-    return response.content[0].text
+    return _resp_text(response)
 
 
 def _gen_lib_queries(manuscript, instruction=""):
@@ -415,12 +435,12 @@ def write_paragraphs_from_manuscript(manuscript, instruction, style, n_paras, re
    > 🔧 보완 제안: 논문으로 완성하려면 더 필요한 것(근거 자료·수치·선행연구 등) 한두 줄 — 없으면 생략{ref_list_rule}
 """
     response = _call_claude(
-        model="claude-sonnet-4-6",
-        max_tokens=8192,
+        model=MODEL_MAIN,
+        max_tokens=32000,
         system=SYSTEM_PROMPT,
         messages=[{"role": "user", "content": prompt}],
     )
-    return response.content[0].text, response.stop_reason == "max_tokens"
+    return _resp_text(response), response.stop_reason == "max_tokens"
 
 
 def ensure_my_papers_indexed(lib, folder):
@@ -489,12 +509,12 @@ def augment_question(question, context):
 def _run_cite_prompt(prompt):
     """인용 삽입/인용 보강 제안 공용 호출. 반환: (본문, 잘림 여부)"""
     response = _call_claude(
-        model="claude-sonnet-4-6",
-        max_tokens=8192,
+        model=MODEL_MAIN,
+        max_tokens=32000,
         system=SYSTEM_PROMPT,
         messages=[{"role": "user", "content": prompt}],
     )
-    return response.content[0].text, response.stop_reason == "max_tokens"
+    return _resp_text(response), response.stop_reason == "max_tokens"
 
 
 def render_cite_plan(plan, external=None):
@@ -546,9 +566,10 @@ def _split_for_correction(text, limit=3000):
 def _run_logic_diagnosis(paragraphs):
     """교정 전에 글 전체를 읽고 논리 진단을 받는다. (진단 텍스트, 글이 잘렸는지) 반환."""
     _paras, _clipped = lr.clip_for_diagnosis(paragraphs)
-    with st.spinner("🧠 글 전체의 논리를 먼저 진단하는 중... (30초~1분)"):
+    with st.spinner("🧠 글 전체의 논리를 먼저 진단하는 중... (1~3분)"):
         _diag = chat_with_claude(
-            [{"role": "user", "content": lr.build_diagnosis_prompt(_paras, _clipped)}])
+            [{"role": "user", "content": lr.build_diagnosis_prompt(_paras, _clipped)}],
+            model=MODEL_DIAG)
     return _diag.strip(), _clipped
 
 
@@ -885,12 +906,12 @@ with st.sidebar:
                 prompt = build_style_prompt(papers)
                 with st.spinner("Claude가 문체 분석 중... (1~2분)"):
                     result = _call_claude(
-                        model="claude-sonnet-4-6",
-                        max_tokens=3000,
+                        model=MODEL_MAIN,
+                        max_tokens=16000,
                         system=SYSTEM_PROMPT,
                         messages=[{"role": "user", "content": prompt}],
                     )
-                    analysis = result.content[0].text
+                    analysis = _resp_text(result)
                 save_style_profile(analysis, str(STYLE_PROFILE))
                 st.success("✅ 스타일 분석 완료!")
                 st.rerun()
