@@ -21,6 +21,7 @@ from export import (to_word, to_markdown, to_word_redline, to_hwpx_redline,
 import inplace_redline as ir
 import journal_format as jf
 import cite_plan as cp
+import logic_review as lr
 from data_analyzer import load_file, summarize_dataframe, summarize_interview, get_preview, get_basic_stats, load_codebook_text, load_document_text
 from stats_runner import (
     run_ttest_ind, run_ttest_rel, run_anova, run_correlation,
@@ -540,6 +541,34 @@ def _split_for_correction(text, limit=3000):
     if cur:
         chunks.append("\n\n".join(cur))
     return chunks or [text]
+
+
+def _run_logic_diagnosis(paragraphs):
+    """교정 전에 글 전체를 읽고 논리 진단을 받는다. (진단 텍스트, 글이 잘렸는지) 반환."""
+    _paras, _clipped = lr.clip_for_diagnosis(paragraphs)
+    with st.spinner("🧠 글 전체의 논리를 먼저 진단하는 중... (30초~1분)"):
+        _diag = chat_with_claude(
+            [{"role": "user", "content": lr.build_diagnosis_prompt(_paras, _clipped)}])
+    return _diag.strip(), _clipped
+
+
+def _render_logic_diagnosis(res, key):
+    """교정 결과 위에 논리 진단서를 보여 준다 (논리 유형으로 교정했을 때만)."""
+    _diag = res.get("diagnosis")
+    if not _diag:
+        return
+    with st.expander("🧠 논리 진단 — 교정 전에 글 전체를 읽고 찾은 논리 문제", expanded=True):
+        if res.get("diag_clipped"):
+            st.warning(f"글이 길어 앞 {lr.DIAGNOSIS_LIMIT:,}자까지만 진단했어요. "
+                       "뒷부분은 문단 범위를 나눠 다시 교정해 주세요.")
+        st.markdown(_diag)
+        _left = lr.unaddressed_issues(_diag, res.get("explanation", ""))
+        if _left:
+            st.info("수정 설명에서 언급되지 않은 진단 항목: "
+                    + ", ".join(f"[L{n}]" for n in _left)
+                    + " — 교정문에 반영됐는지 직접 확인해 주세요.")
+        st.download_button("📋 논리 진단 저장 (.txt)", _diag, file_name="논리진단.txt",
+                           mime="text/plain", key=key)
 
 
 def _parse_correction(resp):
@@ -2177,6 +2206,17 @@ elif mode == "✍️ 글쓰기 교정":
         text_input = st.text_area("교정할 문장/문단을 입력하세요", height=200)
     correction_type = st.selectbox("교정 유형",
         ["학술체로 변환", "문장 명확성 개선", "논리 흐름 개선", "전체 교정"])
+    corr_logic = lr.uses_logic(correction_type)
+    corr_strength = lr.STRENGTH_STRONG
+    if corr_logic:
+        corr_strength = st.radio(
+            "논리 수정 강도", lr.STRENGTHS, horizontal=True,
+            help="강하게: 논리가 서지 않는 문장을 다시 쓰고, 빠진 연결 문장을 보태고, "
+                 "근거보다 센 주장은 수위를 낮춰요. 보통: 원문 문장을 살리고 접속어·연결만 손봐요.",
+        )
+        st.caption("🧠 교정 전에 글 전체를 한 번 읽고 논리 진단(주장–근거, 비약, 과잉 일반화, 모순, "
+                   "문단 연결 등)을 한 뒤, 그 진단을 반영해 교정해요. 글에 없는 근거·인용은 지어내지 않고 "
+                   "'저자 확인 필요'로 남깁니다.")
 
     corr_style_profile = load_style_profile(str(STYLE_PROFILE))
     use_my_style_corr = st.checkbox(
@@ -2245,10 +2285,15 @@ elif mode == "✍️ 글쓰기 교정":
         if _texts:
             _chunks = ir.chunk_numbered(_texts)
             _cmap, _notes, _trunc_any = {}, [], False
+            _diag, _diag_clipped = _run_logic_diagnosis(_texts) if corr_logic else ("", False)
+            _guide = lr.build_type_guide(correction_type, corr_strength, inplace=True)
             _prog = st.progress(0, text=f"교정 중... (0/{len(_chunks)})") if len(_chunks) > 1 else None
             for _ci, (_start, _block) in enumerate(_chunks):
+                _last = _chunks[_ci + 1][0] if _ci + 1 < len(_chunks) else len(_texts)
                 _prompt = f"""다음은 문서에서 추출한 문단들입니다 (⟦번호⟧ 문단). 각 문단을 '{correction_type}' 관점에서 교정해주세요.
 {style_section}
+{_guide}
+{lr.build_diagnosis_block(_diag, _start + 1, _last)}
 [문단들]
 {_block}
 
@@ -2263,7 +2308,7 @@ elif mode == "✍️ 글쓰기 교정":
 
 마지막에:
 [수정 설명]
-- 주요 수정 내용을 항목별로 간단히"""
+{lr.explanation_format(corr_logic, bool(_diag))}"""
                 with st.spinner(f"교정 중... ({_ci + 1}/{len(_chunks)} 구간)"):
                     _resp, _tr = chat_with_claude(
                         [{"role": "user", "content": _prompt}], return_truncated=True)
@@ -2291,6 +2336,7 @@ elif mode == "✍️ 글쓰기 교정":
                     "bytes": _out, "fname": _fname, "mime": _mime, "n": _n,
                     "texts": _texts, "corrected": _corrected,
                     "explanation": "\n\n".join(_notes),
+                    "diagnosis": _diag, "diag_clipped": _diag_clipped,
                 }
                 st.session_state.pop("corr_result", None)
             except Exception as e:
@@ -2301,6 +2347,7 @@ elif mode == "✍️ 글쓰기 교정":
         st.markdown(f"#### 교정 결과 (원본 서식 유지) — 문단 {_ci_res['n']}개 수정, "
                     f"<span style='color:#d32f2f'>빨간색</span> = 수정 부분",
                     unsafe_allow_html=True)
+        _render_logic_diagnosis(_ci_res, "corr_inplace_diag_dl")
         _drift_msgs = []
         for _i, (_o, _c) in enumerate(zip(_ci_res["texts"], _ci_res["corrected"])):
             _miss, _add = _notation_drift(_o, _c or _o)
@@ -2341,10 +2388,19 @@ elif mode == "✍️ 글쓰기 교정":
         style_section = build_style_instruction(corr_style_profile) if use_my_style_corr else ""
         chunks = _split_for_correction(text_input)
         correcteds, notes, truncated_any = [], [], False
+        _diag, _diag_clipped = (
+            _run_logic_diagnosis([p for p in text_input.splitlines() if p.strip()])
+            if corr_logic else ("", False))
+        _guide = lr.build_type_guide(correction_type, corr_strength, inplace=False)
+        _para_pos = 0
         prog = st.progress(0, text=f"교정 중... (0/{len(chunks)} 구간)") if len(chunks) > 1 else None
         for ci, chunk in enumerate(chunks):
+            _n_para = max(1, len([p for p in chunk.splitlines() if p.strip()]))
+            _first, _para_pos = _para_pos + 1, _para_pos + _n_para
             prompt = f"""다음 글을 '{correction_type}' 관점에서 교정해주세요.
 {style_section}
+{_guide}
+{lr.build_diagnosis_block(_diag, _first, _para_pos)}
 [원문]
 {chunk}
 
@@ -2358,7 +2414,7 @@ elif mode == "✍️ 글쓰기 교정":
 (교정된 전체 글만 출력. 머리말·설명·마크다운 서식 없이 순수한 글만. 원문의 모든 문단을 빠짐없이 다룰 것)
 [교정 끝]
 [수정 설명]
-- 무엇을 왜 바꿨는지 항목별로 간단히"""
+{lr.explanation_format(corr_logic, bool(_diag))}"""
             with st.spinner(f"교정 중... ({ci + 1}/{len(chunks)} 구간)"):
                 corr_resp, _trunc = chat_with_claude(
                     [{"role": "user", "content": prompt}], return_truncated=True)
@@ -2378,6 +2434,7 @@ elif mode == "✍️ 글쓰기 교정":
             "original": text_input,
             "corrected": "\n\n".join(correcteds),
             "explanation": "\n\n".join(notes),
+            "diagnosis": _diag, "diag_clipped": _diag_clipped,
         }
         st.session_state.pop("corr_inplace", None)
 
@@ -2385,6 +2442,7 @@ elif mode == "✍️ 글쓰기 교정":
     if corr_res:
         st.markdown("#### 교정 결과 — <span style='color:#d32f2f'>빨간색</span> = 수정된 부분",
                     unsafe_allow_html=True)
+        _render_logic_diagnosis(corr_res, "corr_diag_dl")
         _warn_notation_drift(corr_res["original"], corr_res["corrected"])
         _parts = []
         for _seg, _chg in diff_segments(corr_res["original"], corr_res["corrected"]):
