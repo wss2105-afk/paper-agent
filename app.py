@@ -81,6 +81,8 @@ client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
 # 모델: 일반 기능은 Sonnet 5.5, 글 전체 논리 진단만 Fable 5.2(가장 깊은 추론, 단가 4배).
 MODEL_MAIN = "claude-sonnet-5-5"
 MODEL_DIAG = "claude-fable-5-2"
+# 단락 작성(문헌을 엮어 논증을 세우는 일)만 Opus 5.5 — Sonnet 5.5 단가의 2배.
+MODEL_WRITE = "claude-opus-5-5"
 # 두 모델 모두 안전 분류기가 요청을 거절(stop_reason "refusal")할 수 있다. 거절되면
 # 같은 요청을 서버가 대체 모델로 다시 돌리게 한다(논문 글이 오탐으로 막히는 경우 대비).
 _FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -260,7 +262,8 @@ def write_paragraph_with_refs(topic, style, results, style_profile=None, languag
 {source_list}
 """
     response = _call_claude(
-        model=MODEL_MAIN,
+        model=MODEL_WRITE,
+        output_config={"effort": "high"},  # Opus 5.5는 기본이 medium이라 명시
         max_tokens=16000,
         system=SYSTEM_PROMPT,
         messages=[{"role": "user", "content": prompt}],
@@ -435,7 +438,8 @@ def write_paragraphs_from_manuscript(manuscript, instruction, style, n_paras, re
    > 🔧 보완 제안: 논문으로 완성하려면 더 필요한 것(근거 자료·수치·선행연구 등) 한두 줄 — 없으면 생략{ref_list_rule}
 """
     response = _call_claude(
-        model=MODEL_MAIN,
+        model=MODEL_WRITE,
+        output_config={"effort": "high"},  # Opus 5.5는 기본이 medium이라 명시
         max_tokens=32000,
         system=SYSTEM_PROMPT,
         messages=[{"role": "user", "content": prompt}],
